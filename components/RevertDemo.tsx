@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import {
   useCallback,
   useEffect,
@@ -422,9 +423,14 @@ export default function RevertDemo() {
       {/* header */}
       <header className="border-b border-edge bg-panel/80">
         <div className="mx-auto flex h-14 max-w-[1420px] items-center gap-4 px-6">
-          <span className="font-mono text-xl font-bold tracking-tight text-fg">
-            <span className="text-git-green">⟲</span> revert
-          </span>
+          <Image
+            src="/logo-lockup.png"
+            alt="revert-space"
+            width={488}
+            height={160}
+            priority
+            className="h-9 w-auto"
+          />
           <span className="hidden font-mono text-[11px] tracking-wide text-dim md:block">
             version control for physical spaces
           </span>
