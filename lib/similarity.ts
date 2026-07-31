@@ -26,11 +26,14 @@
 //    back a centimetre off doesn't light up its entire outline.
 // 3. EXPOSURE NORMALIZATION: frames are mean-centered, cancelling webcam
 //    auto-exposure/white-balance drift.
-// 4. BOX MASKING: with a SceneDiff passed, only pixels inside the (padded)
-//    union of its boxes are scored.
+// 4. BOX MASKING, PER-CHANGE EQUAL WEIGHTING: with a SceneDiff passed, each
+//    change is scored independently over its own (padded) box region and the
+//    changes are AVERAGED — every change is worth an equal share of the
+//    meter regardless of its on-screen area, so restoring the small keys
+//    moves the needle as much as restoring the big notebook.
 // 5. LINEAR SCORE: raw = 100 * (1 - changedFraction). Linearity makes the
 //    frontend's S0 calibration equal "share of the original disturbance
-//    removed" — restoring 1 of 3 equal objects reads ~33%.
+//    removed" — restoring 1 of 3 changes reads ~33%.
 
 import type { SceneDiff } from "@/lib/contract";
 
@@ -68,7 +71,7 @@ let cachedBaselineKey: string | null = null;
 let cachedBaseline: { brightness: Float32Array; mean: number } | null = null;
 
 let cachedMaskKey: SceneDiff | null = null;
-let cachedMask: Uint8Array | null = null;
+let cachedMasks: { union: Uint8Array; perChange: Uint8Array[] } | null = null;
 
 // Per-pixel change thresholds from the last calibrateNoise() run.
 let noiseLow: Float32Array | null = null;
@@ -122,11 +125,18 @@ async function getBaseline(
   return cachedBaseline;
 }
 
-function getMask(diff: SceneDiff): Uint8Array | null {
-  if (cachedMaskKey === diff && cachedMask) return cachedMask;
-  const mask = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
-  let any = false;
+// Rasterize each change's (padded) box regions onto the sample grid. Returns
+// the union mask (which pixels need a diff computed at all) plus one mask per
+// change that has at least one box. Null if no change has boxes.
+function getMasks(
+  diff: SceneDiff,
+): { union: Uint8Array; perChange: Uint8Array[] } | null {
+  if (cachedMaskKey === diff && cachedMasks) return cachedMasks;
+  const union = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
+  const perChange: Uint8Array[] = [];
   for (const change of diff.changes) {
+    let any = false;
+    const mask = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
     for (const box of [change.beforeBox, change.afterBox]) {
       if (!box) continue;
       any = true;
@@ -135,14 +145,19 @@ function getMask(diff: SceneDiff): Uint8Array | null {
       const y0 = Math.max(0, Math.floor(((box.ymin - BOX_PAD) / 1000) * SAMPLE_HEIGHT));
       const y1 = Math.min(SAMPLE_HEIGHT - 1, Math.ceil(((box.ymax + BOX_PAD) / 1000) * SAMPLE_HEIGHT));
       for (let y = y0; y <= y1; y++) {
-        for (let x = x0; x <= x1; x++) mask[y * SAMPLE_WIDTH + x] = 1;
+        for (let x = x0; x <= x1; x++) {
+          const i = y * SAMPLE_WIDTH + x;
+          mask[i] = 1;
+          union[i] = 1;
+        }
       }
     }
+    if (any) perChange.push(mask);
   }
-  if (!any) return null;
+  if (perChange.length === 0) return null;
   cachedMaskKey = diff;
-  cachedMask = mask;
-  return mask;
+  cachedMasks = { union, perChange };
+  return cachedMasks;
 }
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -198,15 +213,15 @@ export async function compareFrameToBaseline(
 
   const baseline = await getBaseline(baselineDataUrl);
   const current = toBrightness(video);
-  const mask = diff ? getMask(diff) : null;
+  const masks = diff ? getMasks(diff) : null;
+  const scope = masks ? masks.union : null;
 
-  let changed = 0;
-  let counted = 0;
+  // Pass 1: per-pixel change weight (0..1) for every pixel in scope.
+  const weight = new Float32Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
   for (let y = 0; y < SAMPLE_HEIGHT; y++) {
     for (let x = 0; x < SAMPLE_WIDTH; x++) {
       const i = y * SAMPLE_WIDTH + x;
-      if (mask && !mask[i]) continue;
-      counted++;
+      if (scope && !scope[i]) continue;
       const base = baseline.brightness[i] - baseline.mean;
       // Spatial tolerance: best match within a small neighborhood, so a
       // slightly-off replacement doesn't light up the object's outline.
@@ -224,17 +239,44 @@ export async function compareFrameToBaseline(
       }
       const low = noiseLow ? noiseLow[i] : FALLBACK_LOW;
       if (best > low) {
-        changed += Math.min(1, (best - low) / RAMP);
+        weight[i] = Math.min(1, (best - low) / RAMP);
       }
     }
   }
-  if (counted === 0) return 0;
-  const changedFraction = changed / counted;
+
+  // Pass 2: aggregate. With a diff, each change's box region is scored
+  // independently and the changes are averaged — equal meter share per
+  // change regardless of its area. Without one, whole-frame fraction.
+  let changedFraction: number;
+  let perChangeDebug = "";
+  if (masks) {
+    let sumFractions = 0;
+    const parts: string[] = [];
+    for (const mask of masks.perChange) {
+      let changed = 0;
+      let counted = 0;
+      for (let i = 0; i < mask.length; i++) {
+        if (!mask[i]) continue;
+        counted++;
+        changed += weight[i];
+      }
+      const f = counted === 0 ? 0 : changed / counted;
+      sumFractions += f;
+      parts.push(`${(f * 100).toFixed(0)}%`);
+    }
+    changedFraction = sumFractions / masks.perChange.length;
+    perChangeDebug = ` perChange=[${parts.join(", ")}]`;
+  } else {
+    let changed = 0;
+    const n = weight.length;
+    for (let i = 0; i < n; i++) changed += weight[i];
+    changedFraction = changed / n;
+  }
 
   const raw = 100 * (1 - changedFraction);
   if (process.env.NODE_ENV !== "production") {
     console.debug(
-      `[similarity] scope=${mask ? "boxes" : "frame"} noise=${noiseLow ? "model" : "global"} counted=${counted} changed=${(changedFraction * 100).toFixed(1)}% raw=${raw.toFixed(1)}`,
+      `[similarity] scope=${masks ? "boxes" : "frame"} noise=${noiseLow ? "model" : "global"} changed=${(changedFraction * 100).toFixed(1)}%${perChangeDebug} raw=${raw.toFixed(1)}`,
     );
   }
   return Math.min(100, Math.max(0, raw));
