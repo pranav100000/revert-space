@@ -12,29 +12,31 @@
 //   // display = clamp(((raw - S0) / (100 - S0)) * 100, 0, 100)
 //   // where S0 is the raw score recorded when Restore mode started.
 //
-// Robustness design:
-// - Each frame is mean-centered before comparison, cancelling the webcam's
-//   auto-exposure/auto-white-balance drift (a global brightness shift would
-//   otherwise push every pixel over the noise threshold and tank the score
-//   even for an identical scene).
-// - The score is the FRACTION of pixels that changed, not summed diff
-//   magnitude — magnitude over-punishes high-contrast edges under sub-pixel
-//   camera jitter; a moved object shows up as a coherent changed region
-//   either way.
+// Scoring model — raw is LINEAR in changed area: raw = 100 * (1 - fraction).
+// That linearity matters: it makes the frontend's S0 calibration equal
+// 1 - fraction/fraction0 — i.e. "share of the original disturbance removed" —
+// so restoring 1 of 3 equal objects reads ~33%. Any nonlinear scaling (a
+// saturation cap, a magnitude sum) breaks that proportionality: a cap pins
+// raw at 0 while several objects are displaced, and the meter plays dead
+// until the tail end, then lurches.
+//
+// Robustness:
+// - Frames are mean-centered, cancelling webcam auto-exposure drift.
+// - Per-pixel change is a SOFT threshold (0→1 ramp between SOFT_LOW and
+//   SOFT_HIGH) instead of a binary cutoff, so pixels hovering near the
+//   threshold don't flicker the score frame to frame.
 
 // Comparison resolution — downscaling via drawImage averages ~50 source
 // pixels per target pixel, which is the denoiser.
 const SAMPLE_WIDTH = 160;
 const SAMPLE_HEIGHT = 90;
 
-// Per-pixel brightness diffs below this (out of 255, after mean-centering)
-// are treated as sensor noise / lighting flicker and ignored.
-const NOISE_THRESHOLD = 18;
-
-// Fraction of changed pixels at which similarity bottoms out at 0.
-// One object on a desk occupies roughly 2-6% of the frame; three changes
-// ~10-20%. Tune live: lower = more sensitive meter, higher = more forgiving.
-const MAX_CHANGED_FRACTION = 0.2;
+// Soft threshold ramp (brightness units of 255, after mean-centering):
+// diffs <= SOFT_LOW count 0 (noise), diffs >= SOFT_HIGH count 1 (changed),
+// linear in between. Raise SOFT_LOW if the restored desk won't reach the
+// success threshold; lower it if displaced objects barely register.
+const SOFT_LOW = 12;
+const SOFT_HIGH = 30;
 
 // Decoded-baseline cache, keyed by the data URL string — this function runs
 // every ~600ms with the same baseline, so decode + downsample it once.
@@ -93,7 +95,7 @@ async function getBaseline(
 }
 
 // Compares the committed baseline to the current video frame, returning a
-// stable 0-100 similarity score for a fixed-camera desk scene.
+// 0-100 score linear in changed scene area (100 = identical).
 export async function compareFrameToBaseline(
   baselineDataUrl: string,
   video: HTMLVideoElement,
@@ -115,10 +117,18 @@ export async function compareFrameToBaseline(
       (baseline.brightness[i] - baseline.mean) -
         (current.brightness[i] - current.mean),
     );
-    if (diff >= NOISE_THRESHOLD) changed++;
+    // Soft threshold: 0 below SOFT_LOW, 1 above SOFT_HIGH, linear ramp between.
+    if (diff > SOFT_LOW) {
+      changed += Math.min(1, (diff - SOFT_LOW) / (SOFT_HIGH - SOFT_LOW));
+    }
   }
   const changedFraction = changed / n;
 
-  const similarity = 100 - (changedFraction / MAX_CHANGED_FRACTION) * 100;
-  return Math.min(100, Math.max(0, similarity));
+  const raw = 100 * (1 - changedFraction);
+  if (process.env.NODE_ENV !== "production") {
+    console.debug(
+      `[similarity] changed=${(changedFraction * 100).toFixed(1)}% raw=${raw.toFixed(1)}`,
+    );
+  }
+  return Math.min(100, Math.max(0, raw));
 }
