@@ -49,10 +49,12 @@ const FALLBACK_LOW = 20;
 // Soft-threshold ramp width: diffs count 0 at low, 1 at low + RAMP.
 const RAMP = 18;
 
-// Per-pixel threshold = clamp(NOISE_K * std_i, MIN_FLOOR, ...). 3 sigma:
-// ~99.7% of pure noise stays under the bar.
-const NOISE_K = 3;
-const MIN_FLOOR = 10;
+// Per-pixel threshold = max(MIN_FLOOR, NOISE_K * std_i).
+// NOISE_K is THE sensitivity knob while the noise model is active: raise it
+// for a more forgiving meter, lower it for a stricter one. MIN_FLOOR is the
+// floor for very quiet pixels — raise it too if flat areas still register.
+const NOISE_K = 4.5;
+const MIN_FLOOR = 16;
 
 // Noise-calibration burst: frames sampled and spacing.
 const BURST_FRAMES = 8;
