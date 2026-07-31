@@ -9,7 +9,7 @@ import {
 } from "react";
 import { SceneDiffSchema, type SceneDiff } from "@/lib/contract";
 import { MOCK_DIFF, MOCK_BEFORE_URL, MOCK_AFTER_URL } from "@/lib/mock-diff";
-import { compareFrameToBaseline } from "@/lib/similarity";
+import { calibrateNoise, compareFrameToBaseline } from "@/lib/similarity";
 import { captureFrame, type CapturedFrame } from "@/lib/capture";
 import CameraStage, { type CameraStatus } from "@/components/CameraStage";
 import SceneOverlay from "@/components/SceneOverlay";
@@ -283,11 +283,23 @@ export default function RevertDemo() {
     if (!restoreOn || !ghostSrc) return;
     let cancelled = false;
     let inFlight = false;
+    let noiseReady = false;
     s0Ref.current = null;
     setRawScore(null);
     setCalibrating(true);
 
+    // Per-pixel noise calibration burst (~700ms). The noise model changes
+    // the score scale, so S0 must not be recorded until it's done (or has
+    // failed — comparison then falls back to the global threshold).
+    const video0 = videoRef.current;
+    (video0 ? calibrateNoise(video0) : Promise.resolve())
+      .catch((e) => console.debug("revert: noise calibration skipped:", e))
+      .finally(() => {
+        noiseReady = true;
+      });
+
     const id = setInterval(() => {
+      if (!noiseReady) return;
       if (cancelled || inFlight) return;
       const video = videoRef.current;
       if (!video) return;

@@ -3,88 +3,75 @@
 // zero network. The vision model answers *what changed*; this answers
 // *is it back*.
 //
-// Usage (inside a client component, polled every ~600ms):
+// Usage (inside a client component):
 //
-//   import { compareFrameToBaseline } from "@/lib/similarity";
+//   import { calibrateNoise, compareFrameToBaseline } from "@/lib/similarity";
 //
-//   const raw = await compareFrameToBaseline(baselineDataUrl, videoEl);
+//   await calibrateNoise(videoEl);          // when Restore mode starts (~700ms)
+//   const raw = await compareFrameToBaseline(baselineDataUrl, videoEl, diff);
 //   // raw is 0-100. The frontend calibrates the meter:
 //   // display = clamp(((raw - S0) / (100 - S0)) * 100, 0, 100)
-//   // where S0 is the raw score recorded when Restore mode started.
 //
-// Box masking: pass the SceneDiff as the optional third argument and the
-// score is computed ONLY over the union of its beforeBox/afterBox regions
-// (padded slightly) — pixels outside the known-changed regions can't wobble
-// the meter. Without a diff, the whole frame is compared.
+// How it decides whether a pixel "changed" (the parts that matter):
 //
-// Scoring model — raw is LINEAR in changed area: raw = 100 * (1 - fraction).
-// That linearity matters: it makes the frontend's S0 calibration equal
-// 1 - fraction/fraction0 — i.e. "share of the original disturbance removed" —
-// so restoring 1 of 3 equal objects reads ~33%. Any nonlinear scaling (a
-// saturation cap, a magnitude sum) breaks that proportionality: a cap pins
-// raw at 0 while several objects are displaced, and the meter plays dead
-// until the tail end, then lurches.
-//
-// Robustness:
-// - Frames are mean-centered, cancelling webcam auto-exposure drift.
-// - Per-pixel change is a SOFT threshold (0→1 ramp between SOFT_LOW and
-//   SOFT_HIGH) instead of a binary cutoff, so pixels hovering near the
-//   threshold don't flicker the score frame to frame.
+// 1. PER-PIXEL NOISE MODEL (frozen single-Gaussian background, the useful
+//    core of OpenCV-style background subtraction without the 8MB WASM).
+//    calibrateNoise() samples a short burst of live frames and measures each
+//    pixel's own temporal noise; a pixel's change threshold is 3x its own
+//    std. Edge/texture pixels that naturally flicker by 25 units get a high
+//    bar; flat desk pixels get a low one. This replaces the global
+//    threshold, which was always wrong somewhere.
+// 2. SPATIAL TOLERANCE: each baseline pixel is compared against the best
+//    match in a 3x3 neighborhood of the current frame, so an object put
+//    back a centimetre off doesn't light up its entire outline.
+// 3. EXPOSURE NORMALIZATION: frames are mean-centered, cancelling webcam
+//    auto-exposure/white-balance drift.
+// 4. BOX MASKING: with a SceneDiff passed, only pixels inside the (padded)
+//    union of its boxes are scored.
+// 5. LINEAR SCORE: raw = 100 * (1 - changedFraction). Linearity makes the
+//    frontend's S0 calibration equal "share of the original disturbance
+//    removed" — restoring 1 of 3 equal objects reads ~33%.
 
 import type { SceneDiff } from "@/lib/contract";
 
 // Comparison resolution — downscaling via drawImage averages ~50 source
-// pixels per target pixel, which is the denoiser.
+// pixels per target pixel, which is the first denoiser.
 const SAMPLE_WIDTH = 160;
 const SAMPLE_HEIGHT = 90;
 
-// Soft threshold ramp (brightness units of 255, after mean-centering):
-// diffs <= SOFT_LOW count 0 (noise), diffs >= SOFT_HIGH count 1 (changed),
-// linear in between. Raise SOFT_LOW if the restored desk won't reach the
-// success threshold; lower it if displaced objects barely register.
-// SOFT_LOW is THE sensitivity knob: raise it for a more forgiving meter
-// (restored desk scores higher), lower it for a stricter one.
-const SOFT_LOW = 20;
-const SOFT_HIGH = 38;
+// Fallback global soft threshold (brightness units of 255), used only when
+// no noise model has been calibrated (e.g. cached replay mode).
+const FALLBACK_LOW = 20;
+
+// Soft-threshold ramp width: diffs count 0 at low, 1 at low + RAMP.
+const RAMP = 18;
+
+// Per-pixel threshold = clamp(NOISE_K * std_i, MIN_FLOOR, ...). 3 sigma:
+// ~99.7% of pure noise stays under the bar.
+const NOISE_K = 3;
+const MIN_FLOOR = 10;
+
+// Noise-calibration burst: frames sampled and spacing.
+const BURST_FRAMES = 8;
+const BURST_INTERVAL_MS = 90;
+
+// Spatial tolerance radius in sample pixels (1 => 3x3 neighborhood; each
+// sample pixel is ~6 source pixels, so radius 1 forgives ~1cm placement).
+const SHIFT_RADIUS = 1;
 
 // Padding around each bounding box when masking, in 0-1000 normalized units.
-// Covers slightly-off replacement positions and object shadows.
 const BOX_PAD = 40;
 
-// Decoded-baseline cache, keyed by the data URL string — this function runs
-// every ~600ms with the same baseline, so decode + downsample it once.
+// --- caches / module state --------------------------------------------------
+
 let cachedBaselineKey: string | null = null;
 let cachedBaseline: { brightness: Float32Array; mean: number } | null = null;
 
-// Rasterized box-union mask cache, keyed by the SceneDiff object reference.
 let cachedMaskKey: SceneDiff | null = null;
 let cachedMask: Uint8Array | null = null;
 
-// Rasterize the union of all beforeBox/afterBox regions (0-1000 normalized,
-// padded by BOX_PAD) onto the sample grid. Returns null if the diff has no
-// boxes — callers fall back to whole-frame comparison.
-function getMask(diff: SceneDiff): Uint8Array | null {
-  if (cachedMaskKey === diff && cachedMask) return cachedMask;
-  const mask = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
-  let any = false;
-  for (const change of diff.changes) {
-    for (const box of [change.beforeBox, change.afterBox]) {
-      if (!box) continue;
-      any = true;
-      const x0 = Math.max(0, Math.floor(((box.xmin - BOX_PAD) / 1000) * SAMPLE_WIDTH));
-      const x1 = Math.min(SAMPLE_WIDTH - 1, Math.ceil(((box.xmax + BOX_PAD) / 1000) * SAMPLE_WIDTH));
-      const y0 = Math.max(0, Math.floor(((box.ymin - BOX_PAD) / 1000) * SAMPLE_HEIGHT));
-      const y1 = Math.min(SAMPLE_HEIGHT - 1, Math.ceil(((box.ymax + BOX_PAD) / 1000) * SAMPLE_HEIGHT));
-      for (let y = y0; y <= y1; y++) {
-        for (let x = x0; x <= x1; x++) mask[y * SAMPLE_WIDTH + x] = 1;
-      }
-    }
-  }
-  if (!any) return null;
-  cachedMaskKey = diff;
-  cachedMask = mask;
-  return mask;
-}
+// Per-pixel change thresholds from the last calibrateNoise() run.
+let noiseLow: Float32Array | null = null;
 
 function makeCanvas(): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const canvas = document.createElement("canvas");
@@ -95,8 +82,6 @@ function makeCanvas(): [HTMLCanvasElement, CanvasRenderingContext2D] {
   return [canvas, ctx];
 }
 
-// Downscale a drawable source and return per-pixel brightness (0-255) plus
-// the frame's mean brightness (used to cancel exposure drift).
 function toBrightness(source: HTMLImageElement | HTMLVideoElement): {
   brightness: Float32Array;
   mean: number;
@@ -137,6 +122,68 @@ async function getBaseline(
   return cachedBaseline;
 }
 
+function getMask(diff: SceneDiff): Uint8Array | null {
+  if (cachedMaskKey === diff && cachedMask) return cachedMask;
+  const mask = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
+  let any = false;
+  for (const change of diff.changes) {
+    for (const box of [change.beforeBox, change.afterBox]) {
+      if (!box) continue;
+      any = true;
+      const x0 = Math.max(0, Math.floor(((box.xmin - BOX_PAD) / 1000) * SAMPLE_WIDTH));
+      const x1 = Math.min(SAMPLE_WIDTH - 1, Math.ceil(((box.xmax + BOX_PAD) / 1000) * SAMPLE_WIDTH));
+      const y0 = Math.max(0, Math.floor(((box.ymin - BOX_PAD) / 1000) * SAMPLE_HEIGHT));
+      const y1 = Math.min(SAMPLE_HEIGHT - 1, Math.ceil(((box.ymax + BOX_PAD) / 1000) * SAMPLE_HEIGHT));
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) mask[y * SAMPLE_WIDTH + x] = 1;
+      }
+    }
+  }
+  if (!any) return null;
+  cachedMaskKey = diff;
+  cachedMask = mask;
+  return mask;
+}
+
+const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// Sample a short burst of live frames and build the per-pixel noise model.
+// Call when Restore mode starts, BEFORE the first compareFrameToBaseline —
+// the model changes the score scale, so S0 must be recorded after this.
+// Throws if the video isn't producing frames; callers may ignore the error
+// (comparison falls back to the global threshold).
+export async function calibrateNoise(video: HTMLVideoElement): Promise<void> {
+  noiseLow = null;
+  if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+    throw new Error("similarity: video not ready for noise calibration");
+  }
+  const frames: Float32Array[] = [];
+  for (let f = 0; f < BURST_FRAMES; f++) {
+    const { brightness, mean } = toBrightness(video);
+    // Mean-center each frame so exposure drift during the burst doesn't
+    // masquerade as per-pixel noise.
+    const centered = new Float32Array(brightness.length);
+    for (let i = 0; i < brightness.length; i++) centered[i] = brightness[i] - mean;
+    frames.push(centered);
+    if (f < BURST_FRAMES - 1) await delay(BURST_INTERVAL_MS);
+  }
+  const n = frames[0].length;
+  const low = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    let sum = 0;
+    for (const fr of frames) sum += fr[i];
+    const mean = sum / frames.length;
+    let varSum = 0;
+    for (const fr of frames) {
+      const d = fr[i] - mean;
+      varSum += d * d;
+    }
+    const std = Math.sqrt(varSum / frames.length);
+    low[i] = Math.max(MIN_FLOOR, NOISE_K * std);
+  }
+  noiseLow = low;
+}
+
 // Compares the committed baseline to the current video frame, returning a
 // 0-100 score linear in changed area (100 = identical). When a SceneDiff is
 // provided, only pixels inside its (padded) box union are compared.
@@ -145,7 +192,6 @@ export async function compareFrameToBaseline(
   video: HTMLVideoElement,
   diff?: SceneDiff | null,
 ): Promise<number> {
-  // Video not producing frames yet — no meaningful comparison possible.
   if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
     return 0;
   }
@@ -154,21 +200,32 @@ export async function compareFrameToBaseline(
   const current = toBrightness(video);
   const mask = diff ? getMask(diff) : null;
 
-  // Mean-center both frames so a global exposure/white-balance shift
-  // contributes nothing; only structural differences count.
   let changed = 0;
   let counted = 0;
-  const n = baseline.brightness.length;
-  for (let i = 0; i < n; i++) {
-    if (mask && !mask[i]) continue;
-    counted++;
-    const d = Math.abs(
-      (baseline.brightness[i] - baseline.mean) -
-        (current.brightness[i] - current.mean),
-    );
-    // Soft threshold: 0 below SOFT_LOW, 1 above SOFT_HIGH, linear ramp between.
-    if (d > SOFT_LOW) {
-      changed += Math.min(1, (d - SOFT_LOW) / (SOFT_HIGH - SOFT_LOW));
+  for (let y = 0; y < SAMPLE_HEIGHT; y++) {
+    for (let x = 0; x < SAMPLE_WIDTH; x++) {
+      const i = y * SAMPLE_WIDTH + x;
+      if (mask && !mask[i]) continue;
+      counted++;
+      const base = baseline.brightness[i] - baseline.mean;
+      // Spatial tolerance: best match within a small neighborhood, so a
+      // slightly-off replacement doesn't light up the object's outline.
+      let best = Infinity;
+      const y0 = Math.max(0, y - SHIFT_RADIUS);
+      const y1 = Math.min(SAMPLE_HEIGHT - 1, y + SHIFT_RADIUS);
+      const x0 = Math.max(0, x - SHIFT_RADIUS);
+      const x1 = Math.min(SAMPLE_WIDTH - 1, x + SHIFT_RADIUS);
+      for (let ny = y0; ny <= y1; ny++) {
+        for (let nx = x0; nx <= x1; nx++) {
+          const cur = current.brightness[ny * SAMPLE_WIDTH + nx] - current.mean;
+          const d = Math.abs(base - cur);
+          if (d < best) best = d;
+        }
+      }
+      const low = noiseLow ? noiseLow[i] : FALLBACK_LOW;
+      if (best > low) {
+        changed += Math.min(1, (best - low) / RAMP);
+      }
     }
   }
   if (counted === 0) return 0;
@@ -177,7 +234,7 @@ export async function compareFrameToBaseline(
   const raw = 100 * (1 - changedFraction);
   if (process.env.NODE_ENV !== "production") {
     console.debug(
-      `[similarity] scope=${mask ? "boxes" : "frame"} counted=${counted} changed=${(changedFraction * 100).toFixed(1)}% raw=${raw.toFixed(1)}`,
+      `[similarity] scope=${mask ? "boxes" : "frame"} noise=${noiseLow ? "model" : "global"} counted=${counted} changed=${(changedFraction * 100).toFixed(1)}% raw=${raw.toFixed(1)}`,
     );
   }
   return Math.min(100, Math.max(0, raw));
