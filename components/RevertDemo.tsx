@@ -292,7 +292,7 @@ export default function RevertDemo() {
       const video = videoRef.current;
       if (!video) return;
       inFlight = true;
-      compareFrameToBaseline(ghostSrc, video)
+      compareFrameToBaseline(ghostSrc, video, diff)
         .then((raw) => {
           if (cancelled) return;
           if (s0Ref.current === null) {
@@ -316,7 +316,9 @@ export default function RevertDemo() {
       cancelled = true;
       clearInterval(id);
     };
-  }, [restoreOn, ghostSrc]);
+    // diff in deps: a new diff changes the mask and the raw scale, so the
+    // effect restarts and S0 re-calibrates against the new scope.
+  }, [restoreOn, ghostSrc, diff]);
 
   const s0 = s0Ref.current;
   const calibratedScore =

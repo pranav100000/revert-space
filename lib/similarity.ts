@@ -12,6 +12,11 @@
 //   // display = clamp(((raw - S0) / (100 - S0)) * 100, 0, 100)
 //   // where S0 is the raw score recorded when Restore mode started.
 //
+// Box masking: pass the SceneDiff as the optional third argument and the
+// score is computed ONLY over the union of its beforeBox/afterBox regions
+// (padded slightly) — pixels outside the known-changed regions can't wobble
+// the meter. Without a diff, the whole frame is compared.
+//
 // Scoring model — raw is LINEAR in changed area: raw = 100 * (1 - fraction).
 // That linearity matters: it makes the frontend's S0 calibration equal
 // 1 - fraction/fraction0 — i.e. "share of the original disturbance removed" —
@@ -26,6 +31,8 @@
 //   SOFT_HIGH) instead of a binary cutoff, so pixels hovering near the
 //   threshold don't flicker the score frame to frame.
 
+import type { SceneDiff } from "@/lib/contract";
+
 // Comparison resolution — downscaling via drawImage averages ~50 source
 // pixels per target pixel, which is the denoiser.
 const SAMPLE_WIDTH = 160;
@@ -38,10 +45,44 @@ const SAMPLE_HEIGHT = 90;
 const SOFT_LOW = 12;
 const SOFT_HIGH = 30;
 
+// Padding around each bounding box when masking, in 0-1000 normalized units.
+// Covers slightly-off replacement positions and object shadows.
+const BOX_PAD = 40;
+
 // Decoded-baseline cache, keyed by the data URL string — this function runs
 // every ~600ms with the same baseline, so decode + downsample it once.
 let cachedBaselineKey: string | null = null;
 let cachedBaseline: { brightness: Float32Array; mean: number } | null = null;
+
+// Rasterized box-union mask cache, keyed by the SceneDiff object reference.
+let cachedMaskKey: SceneDiff | null = null;
+let cachedMask: Uint8Array | null = null;
+
+// Rasterize the union of all beforeBox/afterBox regions (0-1000 normalized,
+// padded by BOX_PAD) onto the sample grid. Returns null if the diff has no
+// boxes — callers fall back to whole-frame comparison.
+function getMask(diff: SceneDiff): Uint8Array | null {
+  if (cachedMaskKey === diff && cachedMask) return cachedMask;
+  const mask = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
+  let any = false;
+  for (const change of diff.changes) {
+    for (const box of [change.beforeBox, change.afterBox]) {
+      if (!box) continue;
+      any = true;
+      const x0 = Math.max(0, Math.floor(((box.xmin - BOX_PAD) / 1000) * SAMPLE_WIDTH));
+      const x1 = Math.min(SAMPLE_WIDTH - 1, Math.ceil(((box.xmax + BOX_PAD) / 1000) * SAMPLE_WIDTH));
+      const y0 = Math.max(0, Math.floor(((box.ymin - BOX_PAD) / 1000) * SAMPLE_HEIGHT));
+      const y1 = Math.min(SAMPLE_HEIGHT - 1, Math.ceil(((box.ymax + BOX_PAD) / 1000) * SAMPLE_HEIGHT));
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) mask[y * SAMPLE_WIDTH + x] = 1;
+      }
+    }
+  }
+  if (!any) return null;
+  cachedMaskKey = diff;
+  cachedMask = mask;
+  return mask;
+}
 
 function makeCanvas(): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const canvas = document.createElement("canvas");
@@ -95,10 +136,12 @@ async function getBaseline(
 }
 
 // Compares the committed baseline to the current video frame, returning a
-// 0-100 score linear in changed scene area (100 = identical).
+// 0-100 score linear in changed area (100 = identical). When a SceneDiff is
+// provided, only pixels inside its (padded) box union are compared.
 export async function compareFrameToBaseline(
   baselineDataUrl: string,
   video: HTMLVideoElement,
+  diff?: SceneDiff | null,
 ): Promise<number> {
   // Video not producing frames yet — no meaningful comparison possible.
   if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
@@ -107,27 +150,32 @@ export async function compareFrameToBaseline(
 
   const baseline = await getBaseline(baselineDataUrl);
   const current = toBrightness(video);
+  const mask = diff ? getMask(diff) : null;
 
   // Mean-center both frames so a global exposure/white-balance shift
   // contributes nothing; only structural differences count.
   let changed = 0;
+  let counted = 0;
   const n = baseline.brightness.length;
   for (let i = 0; i < n; i++) {
-    const diff = Math.abs(
+    if (mask && !mask[i]) continue;
+    counted++;
+    const d = Math.abs(
       (baseline.brightness[i] - baseline.mean) -
         (current.brightness[i] - current.mean),
     );
     // Soft threshold: 0 below SOFT_LOW, 1 above SOFT_HIGH, linear ramp between.
-    if (diff > SOFT_LOW) {
-      changed += Math.min(1, (diff - SOFT_LOW) / (SOFT_HIGH - SOFT_LOW));
+    if (d > SOFT_LOW) {
+      changed += Math.min(1, (d - SOFT_LOW) / (SOFT_HIGH - SOFT_LOW));
     }
   }
-  const changedFraction = changed / n;
+  if (counted === 0) return 0;
+  const changedFraction = changed / counted;
 
   const raw = 100 * (1 - changedFraction);
   if (process.env.NODE_ENV !== "production") {
     console.debug(
-      `[similarity] changed=${(changedFraction * 100).toFixed(1)}% raw=${raw.toFixed(1)}`,
+      `[similarity] scope=${mask ? "boxes" : "frame"} counted=${counted} changed=${(changedFraction * 100).toFixed(1)}% raw=${raw.toFixed(1)}`,
     );
   }
   return Math.min(100, Math.max(0, raw));
