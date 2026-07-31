@@ -11,24 +11,35 @@
 //   // raw is 0-100. The frontend calibrates the meter:
 //   // display = clamp(((raw - S0) / (100 - S0)) * 100, 0, 100)
 //   // where S0 is the raw score recorded when Restore mode started.
+//
+// Robustness design:
+// - Each frame is mean-centered before comparison, cancelling the webcam's
+//   auto-exposure/auto-white-balance drift (a global brightness shift would
+//   otherwise push every pixel over the noise threshold and tank the score
+//   even for an identical scene).
+// - The score is the FRACTION of pixels that changed, not summed diff
+//   magnitude — magnitude over-punishes high-contrast edges under sub-pixel
+//   camera jitter; a moved object shows up as a coherent changed region
+//   either way.
 
 // Comparison resolution — downscaling via drawImage averages ~50 source
 // pixels per target pixel, which is the denoiser.
 const SAMPLE_WIDTH = 160;
 const SAMPLE_HEIGHT = 90;
 
-// Per-pixel brightness diffs below this (out of 255) are treated as sensor
-// noise / lighting flicker and ignored.
-const NOISE_THRESHOLD = 12;
+// Per-pixel brightness diffs below this (out of 255, after mean-centering)
+// are treated as sensor noise / lighting flicker and ignored.
+const NOISE_THRESHOLD = 18;
 
-// Mean diff at which similarity bottoms out at 0. Tune live: lower = more
-// sensitive meter, higher = more forgiving.
-const MAX_MEAN_DIFF = 40;
+// Fraction of changed pixels at which similarity bottoms out at 0.
+// One object on a desk occupies roughly 2-6% of the frame; three changes
+// ~10-20%. Tune live: lower = more sensitive meter, higher = more forgiving.
+const MAX_CHANGED_FRACTION = 0.2;
 
 // Decoded-baseline cache, keyed by the data URL string — this function runs
 // every ~600ms with the same baseline, so decode + downsample it once.
 let cachedBaselineKey: string | null = null;
-let cachedBaselineBrightness: Float32Array | null = null;
+let cachedBaseline: { brightness: Float32Array; mean: number } | null = null;
 
 function makeCanvas(): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const canvas = document.createElement("canvas");
@@ -39,19 +50,24 @@ function makeCanvas(): [HTMLCanvasElement, CanvasRenderingContext2D] {
   return [canvas, ctx];
 }
 
-// Downscale a drawable source and return per-pixel brightness (0-255).
-function toBrightness(
-  source: HTMLImageElement | HTMLVideoElement,
-): Float32Array {
+// Downscale a drawable source and return per-pixel brightness (0-255) plus
+// the frame's mean brightness (used to cancel exposure drift).
+function toBrightness(source: HTMLImageElement | HTMLVideoElement): {
+  brightness: Float32Array;
+  mean: number;
+} {
   const [, ctx] = makeCanvas();
   ctx.drawImage(source, 0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
   const { data } = ctx.getImageData(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT);
   const out = new Float32Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
+  let sum = 0;
   for (let i = 0; i < out.length; i++) {
     const p = i * 4;
-    out[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+    const b = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+    out[i] = b;
+    sum += b;
   }
-  return out;
+  return { brightness: out, mean: sum / out.length };
 }
 
 function loadImage(dataUrl: string): Promise<HTMLImageElement> {
@@ -64,17 +80,16 @@ function loadImage(dataUrl: string): Promise<HTMLImageElement> {
   });
 }
 
-async function getBaselineBrightness(
+async function getBaseline(
   baselineDataUrl: string,
-): Promise<Float32Array> {
-  if (cachedBaselineKey === baselineDataUrl && cachedBaselineBrightness) {
-    return cachedBaselineBrightness;
+): Promise<{ brightness: Float32Array; mean: number }> {
+  if (cachedBaselineKey === baselineDataUrl && cachedBaseline) {
+    return cachedBaseline;
   }
   const img = await loadImage(baselineDataUrl);
-  const brightness = toBrightness(img);
+  cachedBaseline = toBrightness(img);
   cachedBaselineKey = baselineDataUrl;
-  cachedBaselineBrightness = brightness;
-  return brightness;
+  return cachedBaseline;
 }
 
 // Compares the committed baseline to the current video frame, returning a
@@ -88,16 +103,22 @@ export async function compareFrameToBaseline(
     return 0;
   }
 
-  const baseline = await getBaselineBrightness(baselineDataUrl);
+  const baseline = await getBaseline(baselineDataUrl);
   const current = toBrightness(video);
 
-  let total = 0;
-  for (let i = 0; i < baseline.length; i++) {
-    const diff = Math.abs(baseline[i] - current[i]);
-    if (diff >= NOISE_THRESHOLD) total += diff;
+  // Mean-center both frames so a global exposure/white-balance shift
+  // contributes nothing; only structural differences count.
+  let changed = 0;
+  const n = baseline.brightness.length;
+  for (let i = 0; i < n; i++) {
+    const diff = Math.abs(
+      (baseline.brightness[i] - baseline.mean) -
+        (current.brightness[i] - current.mean),
+    );
+    if (diff >= NOISE_THRESHOLD) changed++;
   }
-  const meanDiff = total / baseline.length;
+  const changedFraction = changed / n;
 
-  const similarity = 100 - (meanDiff / MAX_MEAN_DIFF) * 100;
+  const similarity = 100 - (changedFraction / MAX_CHANGED_FRACTION) * 100;
   return Math.min(100, Math.max(0, similarity));
 }
