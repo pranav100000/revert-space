@@ -42,8 +42,10 @@ const SAMPLE_HEIGHT = 90;
 // diffs <= SOFT_LOW count 0 (noise), diffs >= SOFT_HIGH count 1 (changed),
 // linear in between. Raise SOFT_LOW if the restored desk won't reach the
 // success threshold; lower it if displaced objects barely register.
-const SOFT_LOW = 12;
-const SOFT_HIGH = 30;
+// SOFT_LOW is THE sensitivity knob: raise it for a more forgiving meter
+// (restored desk scores higher), lower it for a stricter one.
+const SOFT_LOW = 20;
+const SOFT_HIGH = 38;
 
 // Padding around each bounding box when masking, in 0-1000 normalized units.
 // Covers slightly-off replacement positions and object shadows.
